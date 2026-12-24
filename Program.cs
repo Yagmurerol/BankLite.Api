@@ -203,13 +203,18 @@ if (app.Environment.IsDevelopment())
 }
 
 // ✅ SECURITY: Skip HTTPS redirection in Development
+// Güvenlik başlıkları geliştirmede kapalı: CSP, Swagger arayüzünü engelliyor.
 if (!app.Environment.IsDevelopment())
 {
+    app.UseMiddleware<SecurityHeadersMiddleware>();
     app.UseHttpsRedirection();
 }
 
 app.UseAuthentication();
 app.UseAuthorization();
+
+// Giriş, kayıt ve transfer uçlarında deneme sınırı (kimlik doğrulamadan sonra: kullanıcı başına sayar)
+app.UseMiddleware<RateLimitingMiddleware>();
 
 app.MapControllers();
 
