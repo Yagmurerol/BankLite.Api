@@ -25,6 +25,7 @@ namespace BankLite.Api.Services
                 receiptNo,
                 transferId = t.Id,
                 fromAccountId = t.FromAccountId,
+                currency = await _db.Accounts.Where(a => a.Id == t.FromAccountId).Select(a => a.Currency).FirstAsync(),
                 toIban = t.ToIban,
                 amount = t.Amount,
                 description = t.Description,

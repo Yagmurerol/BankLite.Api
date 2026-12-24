@@ -1,43 +1,35 @@
-﻿using BankLite.Api.Models;
-using Microsoft.IdentityModel.Tokens;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
-using System.Text;
+using BankLite.Api.Models;
+using Microsoft.IdentityModel.Tokens;
 
 namespace BankLite.Api.Services
 {
+    public record JwtSettings(SymmetricSecurityKey Key, string Issuer, string Audience, int ExpiresMinutes);
+
     public class JwtService
     {
-        private readonly IConfiguration _cfg;
-        public JwtService(IConfiguration cfg) => _cfg = cfg;
+        public const string SessionVersionClaim = "sv";
+        private readonly JwtSettings _settings;
 
-        public string CreateToken(User user)
+        public JwtService(JwtSettings settings) => _settings = settings;
+
+        public (string Token, DateTime ExpiresAt) CreateToken(User user)
         {
-            var key = _cfg["Jwt:Key"] ?? throw new Exception("Jwt:Key missing");
-            var issuer = _cfg["Jwt:Issuer"];
-            var audience = _cfg["Jwt:Audience"];
-            var expMin = int.TryParse(_cfg["Jwt:ExpiresMinutes"], out var m) ? m : 120;
-
-            var claims = new List<Claim>
-            {
-                new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
-                new Claim("id", user.Id.ToString()),
-                new Claim(ClaimTypes.Name, user.Username),
-                new Claim("fullName", user.FullName),
-                new Claim(ClaimTypes.Role, user.Role)
-            };
-
-            var creds = new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(key)), SecurityAlgorithms.HmacSha256);
-
+            var expiresAt = DateTime.UtcNow.AddMinutes(_settings.ExpiresMinutes);
             var token = new JwtSecurityToken(
-                issuer: issuer,
-                audience: audience,
-                claims: claims,
-                expires: DateTime.UtcNow.AddMinutes(expMin),
-                signingCredentials: creds
-            );
+                issuer: _settings.Issuer,
+                audience: _settings.Audience,
+                claims: new[]
+                {
+                    new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
+                    new Claim(ClaimTypes.Role, user.Role),
+                    new Claim(SessionVersionClaim, user.SessionVersion.ToString())
+                },
+                expires: expiresAt,
+                signingCredentials: new SigningCredentials(_settings.Key, SecurityAlgorithms.HmacSha256));
 
-            return new JwtSecurityTokenHandler().WriteToken(token);
+            return (new JwtSecurityTokenHandler().WriteToken(token), expiresAt);
         }
     }
 }

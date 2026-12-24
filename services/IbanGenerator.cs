@@ -1,20 +1,27 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 
 namespace BankLite.Api.Services
 {
     public static class IbanGenerator
     {
-        // TR + 24 digit
+        // Demo banka kodu. Gerçek bir bankaya ait değildir.
+        private const string BankCode = "99999";
+
+        /// <summary>TR + 2 kontrol hanesi + 5 banka kodu + 1 rezerv + 16 hesap numarası.</summary>
         public static string Generate()
         {
-            Span<byte> bytes = stackalloc byte[12];
-            RandomNumberGenerator.Fill(bytes);
+            var account = new char[16];
+            for (var i = 0; i < account.Length; i++)
+                account[i] = (char)('0' + RandomNumberGenerator.GetInt32(10));
 
-            var digits = new char[24];
-            for (int i = 0; i < 24; i++)
-                digits[i] = (char)('0' + (bytes[i % bytes.Length] % 10));
+            var bban = BankCode + "0" + new string(account);
 
-            return "TR" + new string(digits);
+            // ISO 13616: "TR00" sona taşınır (T=29, R=27), kontrol hanesi 98 - (sayı mod 97)
+            var mod = 0;
+            foreach (var digit in bban + "292700")
+                mod = (mod * 10 + (digit - '0')) % 97;
+
+            return $"TR{98 - mod:D2}{bban}";
         }
     }
 }

@@ -1,59 +1,39 @@
 using BankLite.Api.Services;
-using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using System.Security.Claims;
 
 namespace BankLite.Api.Controllers
 {
-    [ApiController]
-    [Authorize]
-    [Route("api/[controller]")]
-    public class AlertsController : ControllerBase
+    public class AlertsController : ApiController
     {
-        private readonly AlertService _alertService;
-
-        public AlertsController(AlertService alertService)
-        {
-            _alertService = alertService;
-        }
-
-        private int UserId => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+        private readonly AlertService _alerts;
+        public AlertsController(AlertService alerts) => _alerts = alerts;
 
         [HttpGet]
         public async Task<ActionResult> GetAlerts()
-        {
-            var alerts = await _alertService.GetUserAlertsAsync(UserId);
-            
-            return Ok(alerts.Select(a => new
+            => Ok((await _alerts.GetUserAlertsAsync(UserId)).Select(a => new
             {
-                a.Id,
-                type = a.Type.ToString(),
-                a.Title,
-                a.Message,
-                isRead = a.IsRead,
-                createdAt = a.CreatedAt
+                a.Id, type = a.Type.ToString(), a.Title, a.Message, a.IsRead, a.CreatedAt
             }));
-        }
 
-        [HttpPost("{id}/read")]
+        [HttpPost("{id:int}/read")]
         public async Task<ActionResult> MarkAsRead(int id)
         {
-            await _alertService.MarkAsReadAsync(id, UserId);
-            return Ok(new { ok = true });
+            await _alerts.MarkAsReadAsync(id, UserId);
+            return NoContent();
         }
 
-        [HttpDelete("{id}")]
+        [HttpDelete("{id:int}")]
         public async Task<ActionResult> DeleteAlert(int id)
         {
-            await _alertService.DeleteAlertAsync(id, UserId);
-            return Ok(new { ok = true });
+            await _alerts.DeleteAlertAsync(id, UserId);
+            return NoContent();
         }
 
         [HttpDelete]
         public async Task<ActionResult> ClearAll()
         {
-            await _alertService.ClearAllAlertsAsync(UserId);
-            return Ok(new { ok = true });
+            await _alerts.ClearAllAlertsAsync(UserId);
+            return NoContent();
         }
     }
 }

@@ -29,9 +29,9 @@ namespace BankLite.Api.Services
             await _db.SaveChangesAsync();
         }
 
-        public async Task CreateTransferAlertAsync(int userId, decimal amount, string toIban, decimal remainingBalance)
+        public async Task CreateTransferAlertAsync(int userId, decimal amount, string currency, string toIban, decimal remainingBalance)
         {
-            var message = $"{amount:N2} TRY tutarında havale gönderildi. Alıcı: {toIban}. Kalan bakiye: {remainingBalance:N2} TRY";
+            var message = $"{amount:N2} {currency} tutarında havale gönderildi. Alıcı: {toIban}. Kalan bakiye: {remainingBalance:N2} {currency}";
             await CreateAlertAsync(userId, AlertType.Transaction, "Havale İşlemi", message);
 
             // Bakiye kontrolleri
@@ -41,7 +41,7 @@ namespace BankLite.Api.Services
                     userId,
                     AlertType.Warning,
                     "⚠️ Kritik Bakiye Uyarısı",
-                    $"Hesap bakiyeniz 100 TL'nin altına düştü! Mevcut bakiye: {remainingBalance:N2} TRY"
+                    $"Hesap bakiyeniz 100 {currency} altına düştü. Mevcut bakiye: {remainingBalance:N2} {currency}"
                 );
             }
             else if (remainingBalance < 1000)
@@ -50,7 +50,7 @@ namespace BankLite.Api.Services
                     userId,
                     AlertType.Warning,
                     "⚠️ Düşük Bakiye Uyarısı",
-                    $"Hesap bakiyeniz 1000 TL'nin altına düştü. Mevcut bakiye: {remainingBalance:N2} TRY"
+                    $"Hesap bakiyeniz 1000 {currency} altına düştü. Mevcut bakiye: {remainingBalance:N2} {currency}"
                 );
             }
         }
@@ -60,6 +60,7 @@ namespace BankLite.Api.Services
             return await _db.Alerts
                 .Where(a => a.UserId == userId)
                 .OrderByDescending(a => a.CreatedAt)
+                .Take(200)
                 .ToListAsync();
         }
 
@@ -67,7 +68,7 @@ namespace BankLite.Api.Services
         {
             var alert = await _db.Alerts.FirstOrDefaultAsync(a => a.Id == alertId && a.UserId == userId);
             if (alert == null)
-                throw new UnauthorizedAccessException("Alert not found or you don't have access to it.");
+                throw new NotFoundException("Bildirim bulunamadı.");
             
             alert.IsRead = true;
             await _db.SaveChangesAsync();
@@ -77,7 +78,7 @@ namespace BankLite.Api.Services
         {
             var alert = await _db.Alerts.FirstOrDefaultAsync(a => a.Id == alertId && a.UserId == userId);
             if (alert == null)
-                throw new UnauthorizedAccessException("Alert not found or you don't have access to it.");
+                throw new NotFoundException("Bildirim bulunamadı.");
             
             _db.Alerts.Remove(alert);
             await _db.SaveChangesAsync();

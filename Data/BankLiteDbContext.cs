@@ -14,7 +14,6 @@ namespace BankLite.Api.Data
         public DbSet<Receipt> Receipts => Set<Receipt>();
         public DbSet<Beneficiary> Beneficiaries => Set<Beneficiary>();
         public DbSet<Alert> Alerts => Set<Alert>();
-        public DbSet<LoginAttempt> LoginAttempts => Set<LoginAttempt>();
 
         protected override void OnModelCreating(ModelBuilder mb)
         {
@@ -38,6 +37,23 @@ namespace BankLite.Api.Data
             mb.Entity<Transfer>()
                 .Property(t => t.Amount)
                 .HasPrecision(18, 2);
+
+            // Aynı idempotency anahtarı aynı hesapta ikinci transfer oluşturamaz
+            mb.Entity<Transfer>()
+                .Property(t => t.IdempotencyKey)
+                .HasMaxLength(128);
+
+            mb.Entity<Transfer>()
+                .HasIndex(t => new { t.FromAccountId, t.IdempotencyKey })
+                .IsUnique()
+                .HasFilter("[IdempotencyKey] IS NOT NULL");
+
+            // Son savunma hattı: veritabanı eksi bakiyeyi ve sıfır tutarı kabul etmez
+            mb.Entity<Account>()
+                .ToTable(t => t.HasCheckConstraint("CK_Accounts_Balance", "[Balance] >= 0"));
+
+            mb.Entity<Transfer>()
+                .ToTable(t => t.HasCheckConstraint("CK_Transfers_Amount", "[Amount] > 0"));
 
             mb.Entity<TermDeposit>()
                 .Property(td => td.Principal)

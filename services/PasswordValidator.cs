@@ -30,7 +30,7 @@ namespace BankLite.Api.Services
             if (string.IsNullOrWhiteSpace(password))
             {
                 result.IsValid = false;
-                result.Errors.Add("Password cannot be empty");
+                result.Errors.Add("Şifre boş olamaz.");
                 return result;
             }
 
@@ -38,35 +38,35 @@ namespace BankLite.Api.Services
             if (password.Length < 10)
             {
                 result.IsValid = false;
-                result.Errors.Add("Password must be at least 10 characters long");
+                result.Errors.Add("Şifre en az 10 karakter olmalı.");
             }
 
-            // Maximum length (prevent DoS)
-            if (password.Length > 128)
+            // BCrypt yalnızca ilk 72 baytı kullanır; fazlası sessizce yok sayılmasın
+            if (System.Text.Encoding.UTF8.GetByteCount(password) > 72)
             {
                 result.IsValid = false;
-                result.Errors.Add("Password cannot exceed 128 characters");
+                result.Errors.Add("Şifre çok uzun (en fazla 72 bayt).");
             }
 
             // Uppercase requirement
             if (!password.Any(char.IsUpper))
             {
                 result.IsValid = false;
-                result.Errors.Add("Password must contain at least one uppercase letter (A-Z)");
+                result.Errors.Add("Şifrede en az bir büyük harf olmalı.");
             }
 
             // Lowercase requirement
             if (!password.Any(char.IsLower))
             {
                 result.IsValid = false;
-                result.Errors.Add("Password must contain at least one lowercase letter (a-z)");
+                result.Errors.Add("Şifrede en az bir küçük harf olmalı.");
             }
 
             // Numbers requirement
             if (!password.Any(char.IsDigit))
             {
                 result.IsValid = false;
-                result.Errors.Add("Password must contain at least one number (0-9)");
+                result.Errors.Add("Şifrede en az bir rakam olmalı.");
             }
 
             // Special characters requirement
@@ -74,28 +74,28 @@ namespace BankLite.Api.Services
             if (!password.Any(c => specialChars.Contains(c)))
             {
                 result.IsValid = false;
-                result.Errors.Add("Password must contain at least one special character (!@#$%^&* etc.)");
+                result.Errors.Add("Şifrede en az bir sembol olmalı.");
             }
 
             // Common password check
             if (CommonPasswordsList.IsCommonPassword(password))
             {
                 result.IsValid = false;
-                result.Errors.Add("Password is too common. Please choose a more unique password");
+                result.Errors.Add("Bu şifre çok yaygın.");
             }
 
             // No sequential characters (111, aaa, qwerty)
             if (HasSequentialCharacters(password))
             {
                 result.IsValid = false;
-                result.Errors.Add("Password cannot contain sequential characters (e.g., 123, abc, qwerty)");
+                result.Errors.Add("Şifrede 123 veya abc gibi ardışık karakter olmamalı.");
             }
 
             // No repeating characters (aabbcc)
             if (HasExcessiveRepeating(password))
             {
                 result.IsValid = false;
-                result.Errors.Add("Password cannot contain more than 3 consecutive repeating characters");
+                result.Errors.Add("Şifrede aynı karakter arka arkaya 4 kez olmamalı.");
             }
 
             return result;

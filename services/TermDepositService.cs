@@ -1,4 +1,4 @@
-﻿using BankLite.Api.Data;
+using BankLite.Api.Data;
 using BankLite.Api.Dtos;
 using BankLite.Api.Models;
 using Microsoft.EntityFrameworkCore;
@@ -9,90 +9,84 @@ namespace BankLite.Api.Services
     {
         private readonly BankLiteDbContext _db;
         private readonly AccountService _accounts;
+        private readonly IConfiguration _cfg;
 
-        public TermDepositService(BankLiteDbContext db, AccountService accounts)
+        public TermDepositService(BankLiteDbContext db, AccountService accounts, IConfiguration cfg)
         {
             _db = db;
             _accounts = accounts;
+            _cfg = cfg;
         }
 
         public async Task<DepositResponse> OpenAsync(int userId, OpenDepositRequest req)
         {
-            if (req.Principal <= 0) throw new InvalidOperationException("Principal must be > 0");
-            if (req.Days <= 0) throw new InvalidOperationException("Days must be > 0");
-            if (req.Rate <= 0) throw new InvalidOperationException("Rate must be > 0");
-
             var from = await _accounts.GetOwnedAsync(userId, req.FromAccountId);
             var payout = await _accounts.GetOwnedAsync(userId, req.PayoutAccountId);
+            if (payout.IsClosed) throw new BusinessException("Geri ödeme hesabı kapalı.");
+            if (from.Currency != payout.Currency) throw new BusinessException("Hesapların para birimi aynı olmalı.");
+            if (decimal.Round(req.Principal, 2) != req.Principal) throw new BusinessException("Tutarda en fazla iki ondalık hane olabilir.");
 
-            if (from.IsClosed || payout.IsClosed) throw new InvalidOperationException("Account closed");
-            if (from.Currency != payout.Currency) throw new InvalidOperationException("Currency mismatch");
-            if (from.Balance < req.Principal) throw new InvalidOperationException("Yetersiz bakiye");
+            // Faizi müşteri değil banka belirler (yıllık oran, 0.35 = %35).
+            var rate = _cfg.GetValue<decimal?>($"TermDeposits:AnnualRates:{from.Currency}")
+                       ?? throw new BusinessException("Bu para biriminde vadeli hesap açılamıyor.");
 
-            using var trx = await _db.Database.BeginTransactionAsync();
-            await _db.Entry(from).ReloadAsync();
-
-            from.Balance -= req.Principal;
-
-            var d = new TermDeposit
+            var deposit = new TermDeposit
             {
                 UserId = userId,
                 FromAccountId = from.Id,
                 PayoutAccountId = payout.Id,
                 Principal = req.Principal,
-                Rate = req.Rate,
+                Rate = rate,
                 StartDate = DateTime.UtcNow,
-                MaturityDate = DateTime.UtcNow.AddDays(req.Days),
-                Status = TermDepositStatus.Open
+                MaturityDate = DateTime.UtcNow.AddDays(req.Days)
             };
 
-            _db.TermDeposits.Add(d);
+            await using var trx = await _db.Database.BeginTransactionAsync();
+            if (!await _accounts.DebitAsync(from.Id, req.Principal))
+                throw new BusinessException("Bakiye yetersiz veya hesap kapalı.");
+            _db.TermDeposits.Add(deposit);
             await _db.SaveChangesAsync();
             await trx.CommitAsync();
-
-            return new DepositResponse(d.Id, d.FromAccountId, d.PayoutAccountId, d.Principal, d.Rate, d.StartDate, d.MaturityDate, d.Status.ToString());
+            return ToResponse(deposit);
         }
 
         public async Task<DepositResponse> CloseAsync(int userId, int depositId)
         {
-            var d = await _db.TermDeposits.FirstOrDefaultAsync(x => x.Id == depositId && x.UserId == userId);
-            if (d is null) 
-                throw new UnauthorizedAccessException("Term deposit not found or you don't have access to it.");
-            
-            if (d.Status == TermDepositStatus.Closed)
-                return new DepositResponse(d.Id, d.FromAccountId, d.PayoutAccountId, d.Principal, d.Rate, d.StartDate, d.MaturityDate, d.Status.ToString());
+            var deposit = await FindAsync(userId, depositId);
+            if (deposit.Status == TermDepositStatus.Closed) return ToResponse(deposit);
 
-            var payout = await _accounts.GetOwnedAsync(userId, d.PayoutAccountId);
-            if (payout.IsClosed) throw new InvalidOperationException("Payout account is closed.");
+            // Vadesinden önce bozulursa yalnızca ana para, vadesinde ana para ve vade boyunca basit faiz ödenir.
+            var now = DateTime.UtcNow;
+            var days = (decimal)(deposit.MaturityDate - deposit.StartDate).TotalDays;
+            var interest = now >= deposit.MaturityDate
+                ? decimal.Round(deposit.Principal * deposit.Rate * decimal.Round(days) / 365m, 2, MidpointRounding.ToZero)
+                : 0m;
+            var amount = deposit.Principal + interest;
 
-            // MVP faiz hesabı: simple interest (principal * rate * days/365)
-            var totalDays = (DateTime.UtcNow.Date - d.StartDate.Date).TotalDays;
-            if (totalDays < 0) totalDays = 0;
-            var interest = d.Principal * d.Rate * (decimal)(totalDays / 365.0);
-            var payoutAmount = d.Principal + interest;
-
-            using var trx = await _db.Database.BeginTransactionAsync();
-
-            payout.Balance += payoutAmount;
-
-            d.Status = TermDepositStatus.Closed;
-            d.ClosedAt = DateTime.UtcNow;
-            d.PayoutAmount = payoutAmount;
-
-            await _db.SaveChangesAsync();
+            await using var trx = await _db.Database.BeginTransactionAsync();
+            var claimed = await _db.TermDeposits
+                .Where(d => d.Id == depositId && d.Status == TermDepositStatus.Open)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(d => d.Status, TermDepositStatus.Closed)
+                    .SetProperty(d => d.ClosedAt, now)
+                    .SetProperty(d => d.PayoutAmount, amount));
+            if (claimed == 0) throw new BusinessException("Bu vadeli hesap zaten kapatıldı.");
+            if (!await _accounts.CreditAsync(deposit.PayoutAccountId, amount))
+                throw new BusinessException("Geri ödeme hesabı kapalı.");
             await trx.CommitAsync();
 
-            return new DepositResponse(d.Id, d.FromAccountId, d.PayoutAccountId, d.Principal, d.Rate, d.StartDate, d.MaturityDate, d.Status.ToString());
+            return ToResponse(await FindAsync(userId, depositId));
         }
 
         public async Task<List<DepositResponse>> ListAsync(int userId)
-        {
-            var list = await _db.TermDeposits
-                .Where(x => x.UserId == userId)
-                .OrderByDescending(x => x.StartDate)
-                .ToListAsync();
+            => (await _db.TermDeposits.AsNoTracking().Where(x => x.UserId == userId).OrderByDescending(x => x.StartDate).ToListAsync())
+                .Select(ToResponse).ToList();
 
-            return list.Select(d => new DepositResponse(d.Id, d.FromAccountId, d.PayoutAccountId, d.Principal, d.Rate, d.StartDate, d.MaturityDate, d.Status.ToString())).ToList();
-        }
+        private async Task<TermDeposit> FindAsync(int userId, int depositId)
+            => await _db.TermDeposits.AsNoTracking().FirstOrDefaultAsync(x => x.Id == depositId && x.UserId == userId)
+               ?? throw new NotFoundException("Vadeli hesap bulunamadı.");
+
+        private static DepositResponse ToResponse(TermDeposit d)
+            => new(d.Id, d.FromAccountId, d.PayoutAccountId, d.Principal, d.Rate, d.StartDate, d.MaturityDate, d.Status.ToString(), d.PayoutAmount);
     }
 }
