@@ -1,0 +1,43 @@
+name: Testler
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Geçici SQL Server başlat
+        run: |
+          SIFRE="Aa1!$(openssl rand -hex 16)"
+          echo "::add-mask::$SIFRE"
+          docker run -d --name sql -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$SIFRE" -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
+          echo "BANKLITE_TEST_SQL=Server=localhost,1433;User Id=sa;Password=$SIFRE;TrustServerCertificate=True" >> "$GITHUB_ENV"
+          for i in $(seq 1 60); do
+            docker logs sql 2>&1 | grep -q "SQL Server is now ready for client connections" && exit 0
+            sleep 2
+          done
+          docker logs sql; exit 1
+
+      - name: Derle ve test et
+        run: dotnet test tests/BankLite.Api.Tests --configuration Release --logger "console;verbosity=normal"
+
+      - name: Model ile migration uyumlu mu
+        run: |
+          dotnet tool install --global dotnet-ef --version 8.0.11
+          ASPNETCORE_ENVIRONMENT=Development dotnet ef migrations has-pending-model-changes
+
+      - name: Bilinen açığı olan paket var mı
+        run: |
+          dotnet list package --vulnerable --include-transitive | tee paketler.txt
+          ! grep -q "has the following vulnerable packages" paketler.txt

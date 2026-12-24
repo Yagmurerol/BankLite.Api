@@ -1,197 +1,141 @@
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
-using System.Security.Claims;
-using System.Web;
 using BankLite.Api.Data;
 using BankLite.Api.Dtos;
 using BankLite.Api.Models;
 using BankLite.Api.Services;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
 
 namespace BankLite.Api.Controllers;
 
-[ApiController]
-[Route("api/[controller]")]
-public class AuthController : ControllerBase
+public class AuthController : ApiController
 {
-    private readonly BankLiteDbContext _db;
-    private readonly PasswordService _pw;
-    private readonly JwtService _jwt;
-    private readonly ILogger<AuthController> _logger;
+    public const string CookieName = "__Host-banklite";
 
-    public AuthController(
-        BankLiteDbContext db,
-        PasswordService pw,
-        JwtService jwt,
-        ILogger<AuthController> logger)
+    private readonly BankLiteDbContext _db;
+    private readonly AuthService _auth;
+    private readonly PasswordService _passwords;
+    private readonly JwtService _jwt;
+
+    public AuthController(BankLiteDbContext db, AuthService auth, PasswordService passwords, JwtService jwt)
     {
         _db = db;
-        _pw = pw;
+        _auth = auth;
+        _passwords = passwords;
         _jwt = jwt;
-        _logger = logger;
     }
 
     [AllowAnonymous]
+    [EnableRateLimiting("auth")]
     [HttpPost("register")]
-    public async Task<ActionResult> Register(RegisterRequest req)
+    public async Task<ActionResult<UserResponse>> Register(RegisterRequest req)
     {
-        if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.Password))
-            return BadRequest("Username and password required");
+        var errors = _passwords.ValidateComplexity(req.Password).Errors;
+        if (errors.Count > 0) return BadRequest(new { error = "Şifre yeterince güçlü değil.", details = errors });
 
-        // Basic password length check (minimum 6 characters for user experience)
-        if (req.Password.Length < 6)
-            return BadRequest("Password must be at least 6 characters long");
+        var user = await _auth.RegisterAsync(req.Username, req.Password, req.FullName);
+        if (user is null) return BadRequest(new { error = "Bu kullanıcı adı alınmış." });
 
-        var existing = await _db.Users.FirstOrDefaultAsync(u => u.Username == req.Username);
-        if (existing != null) return BadRequest("Username already taken");
-
-        // ✅ FIXED: Role sadece "User" olarak atanıyor (Mass Assignment engellendi)
-        var user = new User
-        {
-            Username = req.Username,
-            FullName = req.FullName ?? req.Username,
-            PasswordHash = _pw.Hash(req.Password),
-            Role = "User",  // Kesinlikle sabit - hiçbir şekilde değiştirilmez
-            CreatedAt = DateTime.UtcNow
-        };
-
-        _db.Users.Add(user);
-        await _db.SaveChangesAsync();
-
-        var token = _jwt.CreateToken(user);
-
-        return Ok(new
-        {
-            token,
-            username = user.Username,
-            fullName = user.FullName,
-            role = user.Role
-        });
+        SignIn(user);
+        return Ok(ToResponse(user));
     }
 
     [AllowAnonymous]
+    [EnableRateLimiting("auth")]
     [HttpPost("login")]
-    public async Task<ActionResult> Login(LoginRequest req)
+    public async Task<ActionResult<UserResponse>> Login(LoginRequest req)
     {
-        // ✅ SECURITY: Validate input
-        if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.Password))
-            return BadRequest("Username and password required");
+        var (result, user) = await _auth.LoginAsync(req.Username, req.Password, req.Code);
+        if (result == LoginResult.TwoFactorRequired)
+            return Unauthorized(new { error = "Doğrulama uygulamanızdaki 6 haneli kodu girin.", code = TransferService.OtpRequiredCode });
+        if (result != LoginResult.Success)
+            return Unauthorized(new { error = $"Bilgiler hatalı. {AuthService.MaxFailedLogins} hatalı denemeden sonra hesap 15 dakika kilitlenir." });
 
-        // ✅ SECURITY: Look up user by username
-        var user = await _db.Users.FirstOrDefaultAsync(u => u.Username == req.Username);
-
-        if (user is null || !_pw.Verify(req.Password, user.PasswordHash))
-            return Unauthorized(new { error = "Invalid credentials" });
-
-        // ✅ SECURITY: Hash upgrade (BCrypt migration)
-        if (_pw.ShouldUpgradeHash(user.PasswordHash))
-        {
-            user.PasswordHash = _pw.Hash(req.Password);
-            await _db.SaveChangesAsync();
-        }
-
-        // ✅ SUCCESS: Create JWT token
-        var token = _jwt.CreateToken(user);
-
-        _logger.LogInformation($"✅ Successful login: {user.Username}");
-
-        return Ok(new
-        {
-            token,
-            username = user.Username,
-            fullName = user.FullName,
-            role = user.Role
-        });
+        SignIn(user!);
+        return Ok(ToResponse(user!));
     }
 
-    // ✅ FIXED: Eski şifre kontrol edilir
-    // ✅ SECURITY: Yeni şifre karmaşıklık gereksinimlerini karşılamalı
-    [Authorize]
+    [HttpGet("me")]
+    public async Task<ActionResult<UserResponse>> Me()
+        => Ok(ToResponse(await _db.Users.AsNoTracking().FirstAsync(u => u.Id == UserId)));
+
+    [HttpPut("me")]
+    public async Task<ActionResult<UserResponse>> UpdateMe(UpdateProfileRequest req)
+    {
+        await _db.Users.Where(u => u.Id == UserId).ExecuteUpdateAsync(s => s.SetProperty(u => u.FullName, req.FullName.Trim()));
+        return await Me();
+    }
+
+    /// <summary>Bu ve diğer tüm cihazlardaki oturumları kapatır.</summary>
+    [HttpPost("logout")]
+    public async Task<ActionResult> Logout()
+    {
+        await _auth.LogoutEverywhereAsync(UserId);
+        Response.Cookies.Delete(CookieName, CookieOptions(null));
+        return NoContent();
+    }
+
+    [EnableRateLimiting("auth")]
     [HttpPost("change-password")]
     public async Task<ActionResult> ChangePassword(ChangePasswordRequest req)
     {
-        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-        if (string.IsNullOrEmpty(userIdClaim) || !int.TryParse(userIdClaim, out var userId))
-            return Unauthorized();
-
-        var user = await _db.Users.FindAsync(userId);
-        if (user is null) return NotFound("User not found");
-
-        // ✅ FIXED: Eski şifre doğrulanıyor
-        if (string.IsNullOrWhiteSpace(req.OldPassword) || !_pw.Verify(req.OldPassword, user.PasswordHash))
-            return Unauthorized("Current password is incorrect");
-
-        // ✅ SECURITY: Validate new password complexity
-        var pwValidation = _pw.ValidateComplexity(req.NewPassword);
-        if (!pwValidation.IsValid)
-        {
-            return BadRequest(new
-            {
-                error = "New password does not meet complexity requirements",
-                details = pwValidation.Errors
-            });
-        }
-
-        // ✅ SECURITY: Prevent using current password
-        if (_pw.Verify(req.NewPassword, user.PasswordHash))
-        {
-            return BadRequest("New password must be different from current password");
-        }
-
-        // Update password
-        var newHash = _pw.Hash(req.NewPassword);
-        user.PasswordHash = newHash;
-        
-        await _db.SaveChangesAsync();
-
-        _logger.LogInformation($"Password changed for user {user.Id}");
-
-        return Ok(new { message = "Password changed successfully" });
+        var errors = await _auth.ChangePasswordAsync(UserId, req.OldPassword, req.NewPassword);
+        if (errors.Count > 0) return BadRequest(new { error = "Şifre değiştirilemedi.", details = errors });
+        await RefreshSessionAsync();
+        return NoContent();
     }
-    private static DateTime UnixTimeStampToDateTime(long unixTimeStamp)
+
+    [EnableRateLimiting("auth")]
+    [HttpPost("2fa/setup")]
+    public async Task<ActionResult> SetupTwoFactor(TwoFactorSetupRequest req)
     {
-        DateTime dateTime = new DateTime(1970, 1, 1, 0, 0, 0, 0, DateTimeKind.Utc);
-        dateTime = dateTime.AddSeconds(unixTimeStamp).ToUniversalTime();
-        return dateTime;
+        if (!await _auth.CheckPasswordAsync(UserId, req.Password)) return BadRequest(new { error = "Şifre hatalı." });
+
+        var secret = await _auth.BeginTwoFactorAsync(UserId);
+        if (secret is null) return BadRequest(new { error = "İki adımlı doğrulama zaten açık." });
+
+        var username = await _db.Users.Where(u => u.Id == UserId).Select(u => u.Username).FirstAsync();
+        return Ok(new { secret, uri = TotpService.BuildUri(username, secret) });
     }
 
-    // ✅ REMOVED: Tüm kullanıcıları listeleme endpoint'i kaldırıldı (güvenlik açığı)
-
-    // ✅ FIXED: IDOR prevention + Mass Assignment prevention
-    [Authorize]
-    [HttpPut("users/{userId}")]
-    public async Task<ActionResult> UpdateUser(int userId, UpdateUserRequest req)
+    [EnableRateLimiting("auth")]
+    [HttpPost("2fa/enable")]
+    public async Task<ActionResult> EnableTwoFactor(TwoFactorCodeRequest req)
     {
-        // ✅ FIXED: Token'daki kullanıcı ID'si kontrol ediliyor - sadece kendi profili düzenlenebilir
-        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-        if (string.IsNullOrEmpty(userIdClaim) || !int.TryParse(userIdClaim, out var currentUserId))
-            return Unauthorized();
-
-        if (currentUserId != userId)
-            return Forbid("You can only update your own profile");
-
-        var user = await _db.Users.FindAsync(userId);
-        if (user is null) return NotFound();
-
-        // ✅ FIXED: Role ASLA değiştirilemiyor (Mass Assignment engellendi)
-        if (!string.IsNullOrWhiteSpace(req.Username))
-        {
-            var existingUsername = await _db.Users.FirstOrDefaultAsync(u => u.Username == req.Username && u.Id != userId);
-            if (existingUsername != null) return BadRequest("Username already taken");
-            user.Username = req.Username;
-        }
-
-        if (!string.IsNullOrWhiteSpace(req.FullName))
-            user.FullName = req.FullName;
-
-        // Küçük not: req.Role gönderilse bile yoksayılır
-
-        await _db.SaveChangesAsync();
-
-        return Ok(new { message = "User updated successfully" });
+        if (!await _auth.SetTwoFactorAsync(UserId, true, req.Code)) return BadRequest(new { error = "Kod hatalı." });
+        await RefreshSessionAsync();
+        return NoContent();
     }
 
-    // ✅ REMOVED: SQL Injection güvenlik açığı olan endpoint kaldırıldı
+    [EnableRateLimiting("auth")]
+    [HttpPost("2fa/disable")]
+    public async Task<ActionResult> DisableTwoFactor(TwoFactorDisableRequest req)
+    {
+        if (!await _auth.CheckPasswordAsync(UserId, req.Password) || !await _auth.SetTwoFactorAsync(UserId, false, req.Code))
+            return BadRequest(new { error = "Şifre veya kod hatalı." });
+        await RefreshSessionAsync();
+        return NoContent();
+    }
 
-    // ✅ REMOVED: Open Redirect güvenlik açığı olan endpoint kaldırıldı
+    // Diğer oturumlar kapandıktan sonra bu cihaz yeni oturumla devam eder
+    private async Task RefreshSessionAsync() => SignIn(await _db.Users.AsNoTracking().FirstAsync(u => u.Id == UserId));
+
+    private void SignIn(User user)
+    {
+        var (token, expiresAt) = _jwt.CreateToken(user);
+        Response.Cookies.Append(CookieName, token, CookieOptions(expiresAt));
+    }
+
+    // HttpOnly: sayfadaki JavaScript okuyamaz. __Host-: yalnızca HTTPS (ve localhost), alt alan adları ezemez.
+    private static CookieOptions CookieOptions(DateTime? expiresAt) => new()
+    {
+        HttpOnly = true,
+        Secure = true,
+        SameSite = SameSiteMode.Strict,
+        Path = "/",
+        Expires = expiresAt
+    };
+
+    private static UserResponse ToResponse(User u) => new(u.Username, u.FullName, u.TwoFactorEnabled);
 }

@@ -1,50 +1,30 @@
-using BankLite.Api.Dtos;
+using BankLite.Api.Services;
 using Microsoft.AspNetCore.Diagnostics;
-using System.Net;
-using System.Text.Json;
 
 namespace BankLite.Api.Middleware;
 
-/// <summary>
-/// Global exception handler that prevents sensitive information disclosure
-/// ✅ SECURITY: All exceptions return generic messages with trace ID only for logging
-/// </summary>
+/// <summary>Beklenen hataları kısa mesajla, beklenmeyenleri yalnızca izleme numarasıyla döndürür.</summary>
 public class GlobalExceptionHandler : IExceptionHandler
 {
     private readonly ILogger<GlobalExceptionHandler> _logger;
 
-    public GlobalExceptionHandler(ILogger<GlobalExceptionHandler> logger)
+    public GlobalExceptionHandler(ILogger<GlobalExceptionHandler> logger) => _logger = logger;
+
+    public async ValueTask<bool> TryHandleAsync(HttpContext context, Exception exception, CancellationToken cancellationToken)
     {
-        _logger = logger;
-    }
+        var (status, message, code) = exception switch
+        {
+            BusinessException e => (StatusCodes.Status400BadRequest, e.Message, e.Code),
+            NotFoundException e => (StatusCodes.Status404NotFound, e.Message, (string?)null),
+            BadHttpRequestException e => (e.StatusCode, "Geçersiz istek.", null),
+            _ => (StatusCodes.Status500InternalServerError, "Beklenmeyen bir hata oluştu.", null)
+        };
 
-    public async ValueTask<bool> TryHandleAsync(
-        HttpContext httpContext,
-        Exception exception,
-        CancellationToken cancellationToken)
-    {
-        // Log the full exception details securely (server-side only)
-        _logger.LogError(exception, 
-            "Unhandled exception: {Path} {Method} | TraceId: {TraceId}", 
-            httpContext.Request.Path, 
-            httpContext.Request.Method,
-            httpContext.TraceIdentifier);
+        if (status >= 500)
+            _logger.LogError(exception, "İşlenmeyen hata {Method} {Path} {TraceId}", context.Request.Method, context.Request.Path, context.TraceIdentifier);
 
-        var response = httpContext.Response;
-        response.ContentType = "application/json";
-        response.StatusCode = (int)HttpStatusCode.InternalServerError;
-
-        // ✅ SECURITY: Generic error message + trace ID (never expose details/stack/table names)
-        var errorResponse = new ErrorResponse(
-            "An error occurred while processing your request.",
-            response.StatusCode,
-            httpContext.TraceIdentifier
-        );
-
-        await response.WriteAsync(
-            JsonSerializer.Serialize(errorResponse),
-            cancellationToken);
-
+        context.Response.StatusCode = status;
+        await context.Response.WriteAsJsonAsync(new { error = message, code, traceId = context.TraceIdentifier }, cancellationToken);
         return true;
     }
 }

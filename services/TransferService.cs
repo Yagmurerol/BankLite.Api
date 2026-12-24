@@ -1,301 +1,246 @@
-﻿using BankLite.Api.Data;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using BankLite.Api.Data;
 using BankLite.Api.Dtos;
 using BankLite.Api.Models;
 using Microsoft.EntityFrameworkCore;
-using System.Security.Cryptography;
-using System.Text;
 
 namespace BankLite.Api.Services
 {
+    /// <summary>
+    /// Transfer iki adımlıdır: başlatma yalnızca kayıt açar, para ancak onayda hareket eder.
+    /// </summary>
     public class TransferService
     {
+        public const string OtpRequiredCode = "otp_required";
+        private const int PendingMinutes = 15;
+        private const int MaxOtpAttempts = 5;
+
         private readonly BankLiteDbContext _db;
         private readonly AccountService _accounts;
         private readonly IbanService _iban;
-        private readonly TwoFactorService _tfa;
+        private readonly AuthService _auth;
         private readonly ReceiptService _receipts;
         private readonly AlertService _alerts;
         private readonly ILogger<TransferService> _logger;
+        private readonly decimal _otpThreshold;
+        private readonly decimal _otpThresholdForeign;
+        private readonly decimal _dailyLimit;
 
-        // ✅ SECURITY (OWASP A04): Timeout for pending transfers (minutes)
-        private const int PENDING_TRANSFER_TIMEOUT_MINUTES = 15;
-
-        public TransferService(
-            BankLiteDbContext db,
-            AccountService accounts,
-            IbanService iban,
-            TwoFactorService tfa,
-            ReceiptService receipts,
-            AlertService alerts,
-            ILogger<TransferService> logger)
+        public TransferService(BankLiteDbContext db, AccountService accounts, IbanService iban, AuthService auth,
+            ReceiptService receipts, AlertService alerts, IConfiguration cfg, ILogger<TransferService> logger)
         {
             _db = db;
             _accounts = accounts;
             _iban = iban;
-            _tfa = tfa;
+            _auth = auth;
             _receipts = receipts;
             _alerts = alerts;
             _logger = logger;
+            _otpThreshold = cfg.GetValue("Transfers:OtpThresholdTry", 5000m);
+            _otpThresholdForeign = cfg.GetValue("Transfers:OtpThresholdForeign", 100m);
+            _dailyLimit = cfg.GetValue("Transfers:DailyLimit", 100000m);
         }
 
         public async Task<InitiateTransferResponse> InitiateAsync(int userId, InitiateTransferRequest req, string? idempotencyKey)
         {
-            if (!string.IsNullOrWhiteSpace(idempotencyKey) && idempotencyKey.Length > 128)
-                throw new InvalidOperationException("Idempotency key too long");
+            if (idempotencyKey?.Length > 128) throw new BusinessException("Idempotency anahtarı çok uzun.");
+            idempotencyKey = string.IsNullOrWhiteSpace(idempotencyKey) ? null : idempotencyKey;
 
-            if (req.Amount <= 0) throw new InvalidOperationException("Amount must be > 0");
+            if (decimal.Round(req.Amount, 2) != req.Amount) throw new BusinessException("Tutarda en fazla iki ondalık hane olabilir.");
 
             var toIban = _iban.Normalize(req.ToIban);
-            if (!_iban.LooksValidTr(toIban)) throw new InvalidOperationException("Invalid IBAN");
+            if (!_iban.IsValidTr(toIban)) throw new BusinessException("Geçersiz IBAN.");
 
-            // From account ownership
             var from = await _accounts.GetOwnedAsync(userId, req.FromAccountId);
-            if (from.IsClosed) throw new InvalidOperationException("Account closed");
-            if (from.Balance < req.Amount) throw new InvalidOperationException("Yetersiz bakiye");
+            var requestHash = BuildRequestHash(req.FromAccountId, toIban, req.Amount, req.Description);
 
-            // To account exists?
-            var toAcc = await _accounts.FindByIbanAsync(toIban);
-            if (toAcc is null) throw new InvalidOperationException("Hedef IBAN bulunamadı");
-            if (toAcc.IsClosed) throw new InvalidOperationException("Hedef hesap kapalı");
-            if (toAcc.Currency != from.Currency) throw new InvalidOperationException("Para birimi farklı (MVP’de engelli)");
-
-            var requestHash = BuildRequestHash(req);
-
-            if (!string.IsNullOrWhiteSpace(idempotencyKey))
+            if (idempotencyKey is not null)
             {
-                var existing = await _db.Transfers
-                    .Include(x => x.FromAccount)
-                    .FirstOrDefaultAsync(x => x.IdempotencyKey == idempotencyKey && x.FromAccount!.UserId == userId);
-
-                if (existing != null)
-                {
-                    if (!string.Equals(existing.RequestHash, requestHash, StringComparison.Ordinal))
-                        throw new InvalidOperationException("Idempotency key reuse with different request");
-
-                    return BuildInitiateResponse(existing);
-                }
+                var existing = await FindByKeyAsync(from.Id, idempotencyKey);
+                if (existing is not null) return Replay(existing, requestHash);
             }
 
-            var t = new Transfer
+            if (from.IsClosed) throw new BusinessException("Hesap kapalı.");
+            if (from.Balance < req.Amount) throw new BusinessException("Yetersiz bakiye.");
+
+            var to = await _accounts.FindByIbanAsync(toIban);
+            if (to is null || to.IsClosed || to.Currency != from.Currency)
+                throw new BusinessException("Bu alıcıya transfer yapılamıyor.");
+            if (to.Id == from.Id) throw new BusinessException("Aynı hesaba transfer yapılamaz.");
+
+            var transfer = new Transfer
             {
                 FromAccountId = from.Id,
                 ToIban = toIban,
                 Amount = req.Amount,
-                Description = req.Description,
-                IdempotencyKey = string.IsNullOrWhiteSpace(idempotencyKey) ? null : idempotencyKey,
+                Description = req.Description?.Trim(),
+                IdempotencyKey = idempotencyKey,
                 RequestHash = requestHash,
-                Status = TransferStatus.Pending,
-                // ✅ SECURITY (OWASP A04): Set timeout - transfer expires if not confirmed
-                PendingExpiresAt = DateTime.UtcNow.AddMinutes(PENDING_TRANSFER_TIMEOUT_MINUTES)
+                OtpRequired = NeedsOtp(from.Currency, req.Amount, await SentTodayAsync(userId, from.Currency)),
+                PendingExpiresAt = DateTime.UtcNow.AddMinutes(PendingMinutes)
             };
 
-            // OTP?
-            if (_tfa.ShouldRequireOtp(req.Amount))
+            _db.Transfers.Add(transfer);
+            try
             {
-                var (code, exp) = _tfa.CreateOtp();
-                t.OtpRequired = true;
-                t.OtpCode = _tfa.HashOtp(code);
-                t.OtpExpiresAt = exp;
-                t.OtpVerified = false;
-
-                await _alerts.CreateAlertAsync(
-                    userId,
-                    AlertType.Security,
-                    "OTP Doğrulama",
-                    "Transfer işlemi için OTP kodu kayıtlı iletişim kanalınıza gönderildi.");
+                await _db.SaveChangesAsync();
+            }
+            catch (DbUpdateException) when (idempotencyKey is not null)
+            {
+                // Aynı anahtarla eşzamanlı ikinci istek: benzersiz indeks ikinciyi durdurur.
+                _db.Entry(transfer).State = EntityState.Detached;
+                var existing = await FindByKeyAsync(from.Id, idempotencyKey);
+                if (existing is null) throw;
+                return Replay(existing, requestHash);
             }
 
-            _db.Transfers.Add(t);
-            await _db.SaveChangesAsync();
-
-            // ✅ SECURITY (OWASP A04): NO automatic completion
-            // Transfer stays in Pending state until user explicitly confirms
-            // Fund movement ONLY happens in CompleteAsync after OTP verification
-
-            return BuildInitiateResponse(t);
+            return ToInitiateResponse(transfer);
         }
 
-        /// <summary>
-        /// ✅ SECURITY (OWASP A04 - Insecure Design): Completes transfer from Pending → Completed
-        /// CRITICAL: Fund movement ONLY happens here, not during initiation
-        /// Phase 2 of 2: After OTP verification (if required)
-        /// 
-        /// Timeline:
-        /// 1. User calls /initiate → Transfer created with Status=Pending, PendingExpiresAt set
-        /// 2. User doesn't confirm → Transfer stays Pending until timeout
-        /// 3. User confirms with OTP → Status transitions to Completed → Funds move
-        /// 
-        /// Timeout Handling:
-        /// - If PendingExpiresAt < Now and Status=Pending → Automatically transitions to Expired
-        /// - Expired transfers cannot be completed
-        /// </summary>
-        public async Task<Transfer> CompleteAsync(int userId, int transferId, string? otp)
+        public async Task<Transfer> CompleteAsync(int userId, int transferId, string? code)
         {
-            // Transfer'i getir
-            var t = await _db.Transfers.FirstOrDefaultAsync(x => x.Id == transferId);
-            if (t is null) throw new InvalidOperationException("Transfer not found");
+            var transfer = await GetOwnedAsync(userId, transferId);
+            var from = transfer.FromAccount!;
 
-            // Ownership: FromAccount user'a ait mi?
-            var from = await _db.Accounts.FirstOrDefaultAsync(a => a.Id == t.FromAccountId);
-            if (from is null) throw new InvalidOperationException("From account missing");
-            if (from.UserId != userId) throw new InvalidOperationException("Not allowed");
-
-            // ✅ SECURITY (OWASP A04): Check if transfer has expired
-            if (t.Status == TransferStatus.Pending && t.PendingExpiresAt < DateTime.UtcNow)
+            if (transfer.Status == TransferStatus.Completed) return transfer;
+            if (transfer.Status != TransferStatus.Pending) throw new BusinessException("Bu transfer artık onaylanamaz.");
+            if (transfer.PendingExpiresAt < DateTime.UtcNow)
             {
-                t.Status = TransferStatus.Expired;
-                await _db.SaveChangesAsync();
-                throw new InvalidOperationException("Transfer has expired. Please initiate a new transfer.");
+                await SetStatusAsync(transferId, TransferStatus.Expired);
+                throw new BusinessException("Transferin süresi doldu. Yeniden başlatın.");
             }
 
-            if (t.Status != TransferStatus.Pending)
+            var verified = false;
+            if (transfer.OtpRequired || NeedsOtp(from.Currency, transfer.Amount, await SentTodayAsync(userId, from.Currency)))
             {
-                // Already completed, failed, or expired
-                return t;
+                await RequireOtpAsync(userId, transferId, code);
+                verified = true;
             }
 
-            // OTP gerekiyorsa doğrula
-            if (t.OtpRequired)
+            var to = await _accounts.FindByIbanAsync(transfer.ToIban);
+            if (to is null) throw new BusinessException("Bu alıcıya transfer yapılamıyor.");
+
+            string? failure = null;
+            await using (var trx = await _db.Database.BeginTransactionAsync())
             {
-                if (!t.OtpVerified)
+                // Kullanıcı satırını kilitler: aynı kullanıcının onayları sıraya girer, günlük limit aşılamaz.
+                await _db.Users.Where(u => u.Id == userId)
+                    .ExecuteUpdateAsync(s => s.SetProperty(u => u.SessionVersion, u => u.SessionVersion));
+
+                var sentToday = await SentTodayAsync(userId, from.Currency);
+                if (sentToday + transfer.Amount > _dailyLimit)
+                    failure = "Günlük transfer limitiniz aşılıyor.";
+                else if (!verified && NeedsOtp(from.Currency, transfer.Amount, sentToday))
+                    throw OtpRequired();
+
+                // Yalnızca bekleyen transfer tamamlanır; iki eşzamanlı onaydan biri 0 satır günceller.
+                var claimed = failure is null && await _db.Transfers
+                    .Where(t => t.Id == transferId && t.Status == TransferStatus.Pending)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(t => t.Status, TransferStatus.Completed)
+                        .SetProperty(t => t.OtpVerified, verified)
+                        .SetProperty(t => t.CompletedAt, DateTime.UtcNow)) == 1;
+
+                if (failure is null && !claimed) throw new BusinessException("Bu transfer zaten işlendi.");
+
+                if (claimed)
                 {
-                    if (!_tfa.Verify(otp ?? "", t.OtpCode ?? "", t.OtpExpiresAt))
-                        throw new InvalidOperationException("OTP hatalı veya süresi doldu");
+                    // Hesaplar hep küçük Id'den büyüğe kilitlenir; karşılıklı transferler birbirini kilitlemez.
+                    var debitFirst = from.Id < to.Id;
+                    var ok = debitFirst
+                        ? await _accounts.DebitAsync(from.Id, transfer.Amount) && await _accounts.CreditAsync(to.Id, transfer.Amount)
+                        : await _accounts.CreditAsync(to.Id, transfer.Amount) && await _accounts.DebitAsync(from.Id, transfer.Amount);
+                    if (!ok) failure = "Bakiye yetersiz veya hesaplardan biri kapalı.";
+                }
 
-                    t.OtpVerified = true;
+                if (failure is null)
+                {
+                    transfer = await _db.Transfers.AsNoTracking().FirstAsync(t => t.Id == transferId);
+                    await _receipts.CreateForTransferAsync(transfer);
+                    var balance = await _db.Accounts.Where(a => a.Id == from.Id).Select(a => a.Balance).FirstAsync();
+                    await _alerts.CreateTransferAlertAsync(userId, transfer.Amount, from.Currency, transfer.ToIban, balance);
+                    await trx.CommitAsync();
+                }
+                else
+                {
+                    await trx.RollbackAsync();
                 }
             }
 
-            // To account
-            var toAcc = await _db.Accounts.FirstOrDefaultAsync(a => a.Iban == t.ToIban);
-            if (toAcc is null) throw new InvalidOperationException("To account not found");
-            if (toAcc.IsClosed) throw new InvalidOperationException("To account closed");
-
-            // Transaction
-            using var trx = await _db.Database.BeginTransactionAsync();
-            try
+            if (failure is not null)
             {
-                // refresh balances
-                await _db.Entry(from).ReloadAsync();
-                await _db.Entry(toAcc).ReloadAsync();
-
-                if (from.IsClosed) throw new InvalidOperationException("From account closed");
-                if (from.Balance < t.Amount) throw new InvalidOperationException("Yetersiz bakiye");
-
-                // ✅ SECURITY (OWASP A04): Fund movement ONLY happens here
-                from.Balance -= t.Amount;
-                toAcc.Balance += t.Amount;
-
-                t.Status = TransferStatus.Completed;
-                t.CompletedAt = DateTime.UtcNow;
-
-                await _db.SaveChangesAsync();
-
-                // Receipt
-                await _receipts.CreateForTransferAsync(t);
-
-                // Alert oluştur (transfer + bakiye uyarıları)
-                await _alerts.CreateTransferAlertAsync(userId, t.Amount, t.ToIban, from.Balance);
-
-                await trx.CommitAsync();
-            }
-            catch
-            {
-                await trx.RollbackAsync();
-                t.Status = TransferStatus.Failed;
-                await _db.SaveChangesAsync();
-                throw;
+                await SetStatusAsync(transferId, TransferStatus.Failed);
+                throw new BusinessException(failure);
             }
 
-            return t;
+            _logger.LogInformation("Transfer tamamlandı {TransferId} {UserId}", transferId, userId);
+            return transfer;
         }
 
-        public async Task<List<TransferResponse>> ListAsync(int userId)
-        {
-            var list = await _db.Transfers
-                .Include(t => t.FromAccount)
+        public Task<List<TransferResponse>> ListAsync(int userId)
+            => _db.Transfers
                 .Where(t => t.FromAccount!.UserId == userId)
                 .OrderByDescending(t => t.CreatedAt)
+                .Take(200)
+                .Select(t => new TransferResponse(t.Id, t.FromAccountId, t.ToIban, t.Amount, t.Description, t.Status.ToString(), t.CreatedAt))
                 .ToListAsync();
 
-            return list.Select(t => new TransferResponse(
-                t.Id,
-                t.FromAccountId,
-                t.ToIban,
-                t.Amount,
-                t.Description,
-                t.Status.ToString(),
-                t.CreatedAt
-            )).ToList();
-        }
-
         public async Task<Transfer> GetOwnedAsync(int userId, int transferId)
+            => await _db.Transfers.AsNoTracking().Include(t => t.FromAccount)
+                   .FirstOrDefaultAsync(t => t.Id == transferId && t.FromAccount!.UserId == userId)
+               ?? throw new NotFoundException("Transfer bulunamadı.");
+
+        private bool NeedsOtp(string currency, decimal amount, decimal sentToday)
+            => sentToday + amount >= (currency == "TRY" ? _otpThreshold : _otpThresholdForeign);
+
+        private static BusinessException OtpRequired()
+            => new("Bu transfer için doğrulama uygulamanızdaki 6 haneli kod gerekiyor.", OtpRequiredCode);
+
+        private async Task RequireOtpAsync(int userId, int transferId, string? code)
         {
-            var t = await _db.Transfers
-                .Include(x => x.FromAccount)
-                .FirstOrDefaultAsync(x => x.Id == transferId);
+            if (!await _db.Users.AnyAsync(u => u.Id == userId && u.TwoFactorEnabled))
+                throw new BusinessException("Bu tutar için önce Ayarlar'dan iki adımlı doğrulamayı açın.", "2fa_setup_required");
+            if (string.IsNullOrEmpty(code)) throw OtpRequired();
+            if (await _auth.VerifyTotpAsync(userId, code)) return;
 
-            if (t is null) 
-                throw new UnauthorizedAccessException("Transfer not found or you don't have access to it.");
-            
-            if (t.FromAccount is null || t.FromAccount.UserId != userId) 
-                throw new UnauthorizedAccessException("You do not have access to this transfer.");
-
-            return t;
+            await _db.Transfers.Where(t => t.Id == transferId)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.OtpFailedAttempts, t => t.OtpFailedAttempts + 1));
+            var cancelled = await _db.Transfers
+                .Where(t => t.Id == transferId && t.Status == TransferStatus.Pending && t.OtpFailedAttempts >= MaxOtpAttempts)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.Status, TransferStatus.Failed));
+            throw new BusinessException(cancelled == 1 ? "Çok fazla hatalı kod girildi, transfer iptal edildi." : "Kod hatalı veya daha önce kullanılmış.");
         }
 
-        private static string BuildRequestHash(InitiateTransferRequest req)
-        {
-            var payload = $"{req.FromAccountId}|{req.ToIban?.Trim().ToUpperInvariant()}|{req.Amount}|{req.Description?.Trim()}";
-            using var sha = SHA256.Create();
-            var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(payload));
-            return Convert.ToHexString(bytes);
-        }
-
-        /// <summary>
-        /// ✅ SECURITY: Get total amount transferred today by user
-        /// Used for daily limit checking
-        /// </summary>
-        private async Task<decimal> GetTodaysTotalTransferAsync(int userId)
+        private async Task<decimal> SentTodayAsync(int userId, string currency)
         {
             var today = DateTime.UtcNow.Date;
-            var totalTransferred = await _db.Transfers
-                .Include(t => t.FromAccount)
-                .Where(t => t.FromAccount!.UserId == userId
-                    && t.CreatedAt.Date == today
-                    && (t.Status == TransferStatus.Completed || t.Status == TransferStatus.Pending))
-                .SumAsync(t => t.Amount);
-
-            return totalTransferred;
+            return await _db.Transfers
+                .Where(t => t.FromAccount!.UserId == userId && t.FromAccount.Currency == currency
+                            && t.Status == TransferStatus.Completed && t.CompletedAt >= today)
+                .SumAsync(t => (decimal?)t.Amount) ?? 0m;
         }
 
-        /// <summary>
-        /// ✅ SECURITY: Get count of transfers today by user
-        /// Used to prevent spam/abuse
-        /// </summary>
-        private async Task<int> GetTodaysTransferCountAsync(int userId)
+        private Task SetStatusAsync(int transferId, TransferStatus status)
+            => _db.Transfers.Where(t => t.Id == transferId && t.Status == TransferStatus.Pending)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.Status, status));
+
+        private Task<Transfer?> FindByKeyAsync(int fromAccountId, string key)
+            => _db.Transfers.AsNoTracking().FirstOrDefaultAsync(t => t.FromAccountId == fromAccountId && t.IdempotencyKey == key);
+
+        private static InitiateTransferResponse Replay(Transfer existing, string requestHash)
+            => existing.RequestHash == requestHash
+                ? ToInitiateResponse(existing)
+                : throw new BusinessException("Bu idempotency anahtarı farklı bir transferde kullanılmış.");
+
+        private static InitiateTransferResponse ToInitiateResponse(Transfer t)
+            => new(t.Id, t.OtpRequired, t.Status.ToString());
+
+        private static string BuildRequestHash(int fromAccountId, string toIban, decimal amount, string? description)
         {
-            var today = DateTime.UtcNow.Date;
-            var count = await _db.Transfers
-                .Include(t => t.FromAccount)
-                .Where(t => t.FromAccount!.UserId == userId
-                    && t.CreatedAt.Date == today)
-                .CountAsync();
-
-            return count;
-        }
-
-        private static InitiateTransferResponse BuildInitiateResponse(Transfer t)
-        {
-            var status = t.Status.ToString();
-            var message = t.Status switch
-            {
-                TransferStatus.Completed => "Transfer completed.",
-                TransferStatus.Failed => "Transfer failed.",
-                _ => t.OtpRequired ? "Transfer pending OTP confirmation." : "Transfer pending."
-            };
-
-            return new InitiateTransferResponse(t.Id, t.OtpRequired, status, message);
+            var payload = $"{fromAccountId}|{toIban}|{amount.ToString("F2", CultureInfo.InvariantCulture)}|{description?.Trim()}";
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload)));
         }
     }
 }

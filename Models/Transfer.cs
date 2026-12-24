@@ -2,10 +2,10 @@ namespace BankLite.Api.Models
 {
     public enum TransferStatus
     {
-        Pending = 0,      // ✅ SECURITY (A04): Waiting for confirmation/OTP
-        Completed = 1,    // ✅ SECURITY (A04): Confirmed and executed
-        Failed = 2,       // ✅ SECURITY (A04): Rejected or expired
-        Expired = 3       // ✅ SECURITY (A04): Timeout without confirmation
+        Pending = 0,    // Onay bekliyor, para hareket etmedi
+        Completed = 1,
+        Failed = 2,
+        Expired = 3     // Süresinde onaylanmadı
     }
 
     public class Transfer
@@ -20,18 +20,12 @@ namespace BankLite.Api.Models
         public string? IdempotencyKey { get; set; }
         public string? RequestHash { get; set; }
 
-        // ✅ SECURITY (OWASP A04 - Insecure Design): 2-Phase Transfer State
-        // Phase 1: Initiate → Status = Pending (no fund movement)
-        // Phase 2: Confirm → Status = Completed (fund movement happens)
-        // Timeout: If not confirmed within PendingExpiresAt → Status = Expired
         public TransferStatus Status { get; set; } = TransferStatus.Pending;
-        public DateTime? PendingExpiresAt { get; set; } = null; // ✅ SECURITY: Timeout for pending transfers
+        public DateTime? PendingExpiresAt { get; set; }
 
-        // OTP
         public bool OtpRequired { get; set; }
         public bool OtpVerified { get; set; }
-        public string? OtpCode { get; set; }
-        public DateTime? OtpExpiresAt { get; set; }
+        public int OtpFailedAttempts { get; set; }
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime? CompletedAt { get; set; }
@@ -40,4 +34,3 @@ namespace BankLite.Api.Models
         public Receipt? Receipt { get; set; }
     }
 }
-

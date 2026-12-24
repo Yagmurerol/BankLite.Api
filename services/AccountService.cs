@@ -1,4 +1,4 @@
-﻿using BankLite.Api.Data;
+using BankLite.Api.Data;
 using BankLite.Api.Dtos;
 using BankLite.Api.Models;
 using Microsoft.EntityFrameworkCore;
@@ -7,138 +7,74 @@ namespace BankLite.Api.Services
 {
     public class AccountService
     {
+        private const int MaxOpenAccounts = 10;
         private readonly BankLiteDbContext _db;
+        private readonly bool _allowInitialDeposit;
 
-        public AccountService(BankLiteDbContext db)
+        public AccountService(BankLiteDbContext db, IConfiguration cfg)
         {
             _db = db;
+            _allowInitialDeposit = cfg.GetValue<bool>("Demo:AllowInitialDeposit");
         }
 
-        // ✅ HESAPLARI LİSTELE
-        public async Task<List<AccountResponse>> ListAsync(int userId)
-        {
-            return await _db.Accounts
+        public Task<List<AccountResponse>> ListAsync(int userId)
+            => _db.Accounts
                 .Where(a => a.UserId == userId)
                 .OrderByDescending(a => a.Id)
-                .Select(a => new AccountResponse(
-                    a.Id,
-                    a.Name,
-                    a.Iban,
-                    a.Currency,
-                    a.Balance,
-                    a.IsClosed
-                ))
+                .Select(a => new AccountResponse(a.Id, a.Name, a.Iban, a.Currency, a.Balance, a.IsClosed))
                 .ToListAsync();
-        }
 
-        /// <summary>
-        /// ✅ SECURITY (OWASP A01 - Broken Access Control): Creates account bound to authenticated user ONLY
-        /// CRITICAL: UserId parameter comes from JWT token verification in controller
-        /// This prevents IDOR - user cannot create accounts for other users
-        /// Request DTO never includes userId/ownerId field (DTO design prevents mass assignment)
-        /// </summary>
         public async Task<AccountResponse> CreateAsync(int userId, CreateAccountRequest req)
         {
-            var currency = (req.Currency ?? "TRY").Trim().ToUpperInvariant();
+            // Gerçek bankada para "yazılarak" oluşmaz. Yalnızca demo ayarı açıksa başlangıç bakiyesi verilir.
+            if (req.InitialDeposit != 0 && !_allowInitialDeposit)
+                throw new BusinessException("Başlangıç bakiyesi bu ortamda kapalı.");
 
-            if (currency != "TRY" && currency != "USD" && currency != "EUR" && currency != "GBP")
-                throw new InvalidOperationException("Invalid currency. Allowed: TRY, USD, EUR, GBP");
+            if (await _db.Accounts.CountAsync(a => a.UserId == userId && !a.IsClosed) >= MaxOpenAccounts)
+                throw new BusinessException($"En fazla {MaxOpenAccounts} açık hesabınız olabilir.");
 
-            if (req.InitialDeposit < 0 || req.InitialDeposit > 1000000)
-                throw new InvalidOperationException("Initial deposit must be between 0 and 1,000,000");
-
-            var name = string.IsNullOrWhiteSpace(req.Name)
-                ? $"Vadesiz {currency}"
-                : req.Name.Trim();
-
-            // IBAN benzersiz üret (unique index var)
-            for (int attempt = 0; attempt < 8; attempt++)
+            var account = new Account
             {
-                var iban = IbanGenerator.Generate().Trim().ToUpperInvariant();
-
-                var acc = new Account
-                {
-                    // ✅ SECURITY (OWASP A01 - Broken Access Control):
-                    // UserId is ALWAYS set from JWT token's userId parameter
-                    // NOT from user input - prevents account creation for other users
-                    UserId = userId,
-                    Name = name,
-                    Currency = currency,
-                    Balance = req.InitialDeposit,
-                    Iban = iban,
-                    IsClosed = false,
-                    CreatedAt = DateTime.UtcNow,
-                    ClosedAt = null
-                };
-
-                _db.Accounts.Add(acc);
-
-                try
-                {
-                    await _db.SaveChangesAsync();
-
-                    return new AccountResponse(
-                        acc.Id,
-                        acc.Name,
-                        acc.Iban,
-                        acc.Currency,
-                        acc.Balance,
-                        acc.IsClosed
-                    );
-                }
-                catch (DbUpdateException)
-                {
-                    // IBAN çakışması (çok düşük ihtimal) → yeniden dene
-                }
-            }
-
-            throw new Exception("IBAN üretilemedi, tekrar deneyin");
+                UserId = userId,
+                Name = req.Name.Trim(),
+                Currency = req.Currency,
+                Balance = decimal.Round(req.InitialDeposit, 2),
+                Iban = IbanGenerator.Generate()
+            };
+            _db.Accounts.Add(account);
+            await _db.SaveChangesAsync();
+            return new AccountResponse(account.Id, account.Name, account.Iban, account.Currency, account.Balance, account.IsClosed);
         }
 
-        // ✅ HESAP KAPAT
         public async Task CloseAsync(int userId, int accountId)
         {
-            var acc = await _db.Accounts
-                .FirstOrDefaultAsync(a => a.Id == accountId && a.UserId == userId);
+            await GetOwnedAsync(userId, accountId);
 
-            if (acc == null)
-                throw new UnauthorizedAccessException("Account not found or you don't have access to it.");
-
-            if (acc.IsClosed)
-                throw new InvalidOperationException("Account is already closed.");
-
-            // İstersen bunu kaldırabilirsin; ama bankacılık mantığında genelde 0 olmalı
-            if (acc.Balance != 0)
-                throw new InvalidOperationException("Account cannot be closed unless balance is zero.");
-
-            acc.IsClosed = true;
-            acc.ClosedAt = DateTime.UtcNow;
-
-            await _db.SaveChangesAsync();
+            // Bakiye kontrolü ve kapatma tek komutta: araya para girişi sıkışamaz.
+            var closed = await _db.Accounts
+                .Where(a => a.Id == accountId && a.UserId == userId && !a.IsClosed && a.Balance == 0)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(a => a.IsClosed, true)
+                    .SetProperty(a => a.ClosedAt, DateTime.UtcNow));
+            if (closed == 0) throw new BusinessException("Hesap zaten kapalı veya bakiyesi sıfır değil.");
         }
 
-        // ✅ (TRANSFER / MEVDUAT İÇİN) Bu kullanıcıya ait hesabı getir
         public async Task<Account> GetOwnedAsync(int userId, int accountId)
-        {
-            var acc = await _db.Accounts
-                .FirstOrDefaultAsync(a => a.Id == accountId && a.UserId == userId);
+            => await _db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == accountId && a.UserId == userId)
+               ?? throw new NotFoundException("Hesap bulunamadı.");
 
-            if (acc == null)
-                throw new UnauthorizedAccessException("Account not found or you don't have access to it.");
+        public Task<Account?> FindByIbanAsync(string iban)
+            => _db.Accounts.AsNoTracking().FirstOrDefaultAsync(a => a.Iban == iban);
 
-            return acc;
-        }
+        /// <summary>Bakiye yeterliyse düşer. Kontrol ve düşme tek SQL komutudur, bakiye eksiye inemez.</summary>
+        public async Task<bool> DebitAsync(int accountId, decimal amount)
+            => await _db.Accounts
+                .Where(a => a.Id == accountId && !a.IsClosed && a.Balance >= amount)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.Balance, a => a.Balance - amount)) == 1;
 
-        // ✅ (TRANSFER İÇİN) IBAN ile hesap bul
-        public async Task<Account?> FindByIbanAsync(string iban)
-        {
-            if (string.IsNullOrWhiteSpace(iban))
-                return null;
-
-            var norm = iban.Trim().ToUpperInvariant();
-
-            return await _db.Accounts
-                .FirstOrDefaultAsync(a => a.Iban == norm);
-        }
+        public async Task<bool> CreditAsync(int accountId, decimal amount)
+            => await _db.Accounts
+                .Where(a => a.Id == accountId && !a.IsClosed)
+                .ExecuteUpdateAsync(s => s.SetProperty(a => a.Balance, a => a.Balance + amount)) == 1;
     }
 }

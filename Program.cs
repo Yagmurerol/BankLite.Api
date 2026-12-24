@@ -1,221 +1,157 @@
-﻿using BankLite.Api.Data;
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.RateLimiting;
+using BankLite.Api.Controllers;
+using BankLite.Api.Data;
 using BankLite.Api.Middleware;
 using BankLite.Api.Services;
-using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
-using Microsoft.OpenApi.Models;
-using System.IdentityModel.Tokens.Jwt;
-using System.Security.Claims;
-using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
+var cfg = builder.Configuration;
 
-// ================== SERVICES ==================
-
-// ✅ SECURITY: Enable automatic model validation
-builder.Services.AddControllers(options =>
+builder.WebHost.ConfigureKestrel(o =>
 {
-    // Suppress automatic 400 response to allow custom error handling
-    options.SuppressImplicitRequiredAttributeForNonNullableReferenceTypes = false;
+    o.AddServerHeader = false;
+    o.Limits.MaxRequestBodySize = 64 * 1024;
 });
 
-// Add exception handler
+builder.Services.AddControllers();
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 builder.Services.AddProblemDetails();
 
+builder.Services.AddDbContext<BankLiteDbContext>(o => o.UseSqlServer(cfg.GetConnectionString("Default")));
 
-// DB
-builder.Services.AddDbContext<BankLiteDbContext>(opt =>
-{
-    opt.UseSqlServer(builder.Configuration.GetConnectionString("Default"));
-});
+// TOTP anahtarlarını şifreler. Birden çok sunucuda ortak bir anahtar klasörü gerekir.
+var dataProtection = builder.Services.AddDataProtection().SetApplicationName("BankLite");
+if (cfg["DataProtection:KeysPath"] is { Length: > 0 } keysPath)
+    dataProtection.PersistKeysToFileSystem(new DirectoryInfo(keysPath));
 
-// Services
+builder.Services.AddSingleton<IbanService>();
+builder.Services.AddSingleton<PasswordService>();
+builder.Services.AddSingleton<TotpService>();
+builder.Services.AddSingleton<JwtService>();
 builder.Services.AddScoped<AccountService>();
 builder.Services.AddScoped<AlertService>();
+builder.Services.AddScoped<AuthService>();
 builder.Services.AddScoped<BeneficiaryService>();
-builder.Services.AddScoped<IbanService>();
-builder.Services.AddScoped<JwtService>();
-builder.Services.AddScoped<PasswordService>();
 builder.Services.AddScoped<ReceiptService>();
-builder.Services.AddScoped<RedirectService>();
 builder.Services.AddScoped<TermDepositService>();
 builder.Services.AddScoped<TransferService>();
-builder.Services.AddScoped<TwoFactorService>();
 
-// JWT Auth
-var jwtKey = builder.Configuration["Jwt:Key"];
+// Anahtar repoda tutulmaz. Geliştirmede tanımlı değilse her açılışta rastgele üretilir (oturumlar yenilenir).
+var jwtKey = cfg["Jwt:Key"];
+if (string.IsNullOrEmpty(jwtKey) && builder.Environment.IsDevelopment())
+    jwtKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48));
+if (jwtKey is null || Encoding.UTF8.GetByteCount(jwtKey) < 32)
+    throw new InvalidOperationException("Jwt:Key tanımlı değil veya 32 bayttan kısa. README'deki Yayına alma bölümüne bakın.");
 
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-    .AddJwtBearer(opt =>
-    {
-        opt.IncludeErrorDetails = true;
-        opt.TokenValidationParameters = new TokenValidationParameters
-        {
-            ValidateIssuer = !builder.Environment.IsDevelopment(),
-            ValidateAudience = !builder.Environment.IsDevelopment(),
-            ValidateLifetime = true,
-            ValidateIssuerSigningKey = true,
-            RequireSignedTokens = true,
-            ClockSkew = TimeSpan.Zero,
-            ValidIssuer = builder.Configuration["Jwt:Issuer"],
-            ValidAudience = builder.Configuration["Jwt:Audience"],
-            ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
-            IssuerSigningKey = new SymmetricSecurityKey(
-                Encoding.UTF8.GetBytes(jwtKey!)
-            )
-        };
+var jwt = new JwtSettings(
+    new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)),
+    cfg["Jwt:Issuer"] ?? "BankLite",
+    cfg["Jwt:Audience"] ?? "BankLiteClient",
+    cfg.GetValue("Jwt:ExpiresMinutes", 15));
+builder.Services.AddSingleton(jwt);
 
-        opt.Events = new JwtBearerEvents
-        {
-            OnAuthenticationFailed = context =>
-            {
-                var logger = context.HttpContext.RequestServices
-                    .GetRequiredService<ILoggerFactory>()
-                    .CreateLogger("JwtAuth");
-                logger.LogError(context.Exception, "❌ JWT authentication failed: {Message}", context.Exception?.Message);
-                logger.LogError("Token validation details - Exception type: {ExceptionType}", context.Exception?.GetType().Name);
-                return Task.CompletedTask;
-            },
-            OnMessageReceived = context =>
-            {
-                var logger = context.HttpContext.RequestServices
-                    .GetRequiredService<ILoggerFactory>()
-                    .CreateLogger("JwtAuth");
-                var authHeader = context.Request.Headers["Authorization"].FirstOrDefault();
-                logger.LogWarning("JWT header present: {Present}, length: {Length}",
-                    !string.IsNullOrWhiteSpace(authHeader),
-                    authHeader?.Length ?? 0);
-                return Task.CompletedTask;
-            },
-            OnChallenge = context =>
-            {
-                var logger = context.HttpContext.RequestServices
-                    .GetRequiredService<ILoggerFactory>()
-                    .CreateLogger("JwtAuth");
-                logger.LogWarning("JWT challenge: {Error} {Description}", context.Error, context.ErrorDescription);
-                return Task.CompletedTask;
-            },
-            OnTokenValidated = context =>
-            {
-                if (context.SecurityToken is not JwtSecurityToken jwt ||
-                    !string.Equals(jwt.Header.Alg, SecurityAlgorithms.HmacSha256, StringComparison.Ordinal))
-                {
-                    context.Fail("Invalid token algorithm");
-                }
-
-                return Task.CompletedTask;
-            }
-        };
-    });
-
-builder.Services.AddAuthorization(options =>
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
 {
-
-    options.AddPolicy("AdminOnly", policy =>
-        policy.RequireRole("Admin"));
+    o.MapInboundClaims = false;
+    o.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidIssuer = jwt.Issuer,
+        ValidAudience = jwt.Audience,
+        IssuerSigningKey = jwt.Key,
+        ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
+        ClockSkew = TimeSpan.Zero,
+        RoleClaimType = ClaimTypes.Role
+    };
+    o.Events = new JwtBearerEvents
+    {
+        // Oturum yalnızca HttpOnly çerezden okunur
+        OnMessageReceived = ctx =>
+        {
+            ctx.Token = ctx.Request.Cookies[AuthController.CookieName];
+            if (string.IsNullOrEmpty(ctx.Token)) ctx.NoResult();
+            return Task.CompletedTask;
+        },
+        // Şifre değişince, 2FA açılıp kapanınca veya çıkışta sürüm artar; eski oturumlar reddedilir
+        OnTokenValidated = async ctx =>
+        {
+            var db = ctx.HttpContext.RequestServices.GetRequiredService<BankLiteDbContext>();
+            var ok = int.TryParse(ctx.Principal?.FindFirstValue(ClaimTypes.NameIdentifier), out var id)
+                     && int.TryParse(ctx.Principal.FindFirstValue(JwtService.SessionVersionClaim), out var version)
+                     && await db.Users.AnyAsync(u => u.Id == id && u.SessionVersion == version);
+            if (!ok) ctx.Fail("Oturum geçersiz.");
+        }
+    };
 });
 
-// Swagger + JWT
-builder.Services.AddSwaggerGen(c =>
+// [AllowAnonymous] yazılmayan her uç oturum ister; unutulan bir uç açıkta kalmaz
+builder.Services.AddAuthorization(o =>
+    o.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
+
+builder.Services.AddRateLimiter(o =>
 {
-    c.SwaggerDoc("v1", new OpenApiInfo
-    {
-        Title = "BankLite API",
-        Version = "v1"
-    });
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.OnRejected = async (ctx, ct) =>
+        await ctx.HttpContext.Response.WriteAsJsonAsync(new { error = "Çok fazla istek. Bir dakika sonra tekrar deneyin." }, ct);
 
+    static string Ip(HttpContext c) => c.Connection.RemoteIpAddress?.ToString() ?? "bilinmiyor";
+    static RateLimitPartition<string> PerMinute(string key, int limit) => RateLimitPartition.GetSlidingWindowLimiter(key,
+        _ => new SlidingWindowRateLimiterOptions { PermitLimit = limit, Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 6 });
 
-    c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
-    {
-        Name = "Authorization",
-        Type = SecuritySchemeType.Http,
-        Scheme = "bearer",
-        BearerFormat = "JWT",
-        In = ParameterLocation.Header,
-        Description = "JWT token gir: Bearer {token}"
-    });
-
-    c.AddSecurityRequirement(new OpenApiSecurityRequirement
-    {
-        {
-            new OpenApiSecurityScheme
-            {
-                Reference = new OpenApiReference
-                {
-                    Type = ReferenceType.SecurityScheme,
-                    Id = "Bearer"
-                }
-            },
-            new string[] {}
-        }
-    });
+    var auth = cfg.GetValue("RateLimits:AuthPerMinute", 10);
+    var money = cfg.GetValue("RateLimits:MoneyPerMinute", 20);
+    var general = cfg.GetValue("RateLimits:GeneralPerMinute", 300);
+    o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(c => PerMinute(Ip(c), general));
+    o.AddPolicy("auth", c => PerMinute("auth:" + Ip(c), auth));
+    o.AddPolicy("money", c => PerMinute("money:" + (c.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? Ip(c)), money));
 });
 
-// ✅ SECURITY: Strict CORS policy - environment/config driven allowlist
-builder.Services.AddCors(options =>
+builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
+    .WithOrigins(cfg.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>())
+    .WithMethods("GET", "POST", "PUT", "DELETE")
+    .WithHeaders("Content-Type", "X-Idempotency-Key")
+    .AllowCredentials()));
+
+builder.Services.AddHsts(o =>
 {
-    options.AddPolicy("Secure", policy =>
-    {
-        var origins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
-        if (origins.Length > 0)
-        {
-            policy.WithOrigins(origins)
-                  .AllowAnyHeader()
-                  .AllowAnyMethod();
-
-            if (builder.Configuration.GetValue<bool>("Cors:AllowCredentials"))
-            {
-                policy.AllowCredentials();
-            }
-        }
-        else
-        {
-            // No allowed origins configured: deny all cross-origin requests
-            policy.DisallowCredentials();
-        }
-    });
+    o.MaxAge = TimeSpan.FromDays(365);
+    o.IncludeSubDomains = true;
 });
-
-  
+builder.Services.AddSwaggerGen(c => c.SchemaFilter<SwaggerPasswordMaskFilter>());
 
 var app = builder.Build();
 
-// ================== PIPELINE ==================
-
-// Exception handling middleware
 app.UseExceptionHandler();
+app.UseMiddleware<SecurityHeadersMiddleware>();
 
-// ✅ SECURITY: Use strict CORS policy
-app.UseCors("Secure");
-
-// ✅ SECURITY: Only expose Swagger in Development (BEFORE authentication!)
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
-    app.UseSwaggerUI(c =>
-    {
-        c.SwaggerEndpoint("/swagger/v1/swagger.json", "BankLite API v1");
-        c.RoutePrefix = ""; // Swagger at root /
-    });
+    app.UseSwaggerUI();
 }
-
-// ✅ SECURITY: Skip HTTPS redirection in Development
-// Güvenlik başlıkları geliştirmede kapalı: CSP, Swagger arayüzünü engelliyor.
-if (!app.Environment.IsDevelopment())
+else
 {
-    app.UseMiddleware<SecurityHeadersMiddleware>();
+    app.UseHsts();
     app.UseHttpsRedirection();
 }
 
+app.UseCors();
+app.UseMiddleware<CookieOriginMiddleware>();
 app.UseAuthentication();
+app.UseRateLimiter();
 app.UseAuthorization();
 
-// Giriş, kayıt ve transfer uçlarında deneme sınırı (kimlik doğrulamadan sonra: kullanıcı başına sayar)
-app.UseMiddleware<RateLimitingMiddleware>();
-
 app.MapControllers();
+app.MapGet("/health", () => Results.Ok(new { status = "ok" })).AllowAnonymous();
 
 app.Run();
+
+// Testlerin uygulamayı başlatabilmesi için
+public partial class Program { }
