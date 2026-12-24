@@ -24,10 +24,10 @@ namespace BankLite.Api.Dtos
     public record InitiateTransferResponse(int TransferId, bool OtpRequired, string Status, string Message);
 
     public record ConfirmTransferRequest(
-        [Required(ErrorMessage = "OTP code is required")]
+        // OTP yalnızca transfer bunu istiyorsa gerekir; kontrol TransferService.CompleteAsync içinde
         [StringLength(6, MinimumLength = 6, ErrorMessage = "OTP must be exactly 6 digits")]
         [RegularExpression(@"^\d{6}$", ErrorMessage = "OTP must contain only digits")]
-        string OtpCode
+        string? OtpCode = null
     );
 
     public record ConfirmTransferResponse(int TransferId, string Status, string Message);
